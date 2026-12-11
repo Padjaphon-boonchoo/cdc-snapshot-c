@@ -1,0 +1,7 @@
+build/
+*.o
+*.out
+.DS_Store
+cdc-snap
+test_runner
+/tmp_repo/
