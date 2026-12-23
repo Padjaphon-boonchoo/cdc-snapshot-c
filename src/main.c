@@ -54,9 +54,11 @@ int main(int argc, char **argv) {
         RepoStats stats;
         int ok = repo_verify(argv[2], &stats);
         printf("{\"snapshots\":%zu,\"unique_chunks\":%zu,\"physical_bytes\":%zu,"
-               "\"verified_chunks\":%zu,\"corrupted_chunks\":%zu}\n",
+               "\"verified_chunks\":%zu,\"corrupted_chunks\":%zu,\"referenced_chunks\":%zu,"
+               "\"missing_chunks\":%zu,\"invalid_snapshots\":%zu}\n",
                stats.snapshot_count, stats.unique_chunk_files, stats.physical_bytes,
-               stats.verified_chunks, stats.corrupted_chunks);
+               stats.verified_chunks, stats.corrupted_chunks, stats.referenced_chunks,
+               stats.missing_chunks, stats.invalid_snapshots);
         return ok == 0 ? 0 : 1;
     }
 

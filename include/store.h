@@ -19,6 +19,9 @@ typedef struct {
     size_t physical_bytes;
     size_t verified_chunks;
     size_t corrupted_chunks;
+    size_t referenced_chunks;  /* chunk references across all snapshots */
+    size_t missing_chunks;     /* references to absent, corrupt or wrong-size chunks */
+    size_t invalid_snapshots;  /* snapshots that are malformed or incomplete */
 } RepoStats;
 
 int repo_init(const char *repo_dir);

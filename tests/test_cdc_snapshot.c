@@ -10,6 +10,14 @@
 #include "sha256.h"
 #include "store.h"
 
+/* Checked snprintf: aborts the test on truncation (and keeps gcc -Wformat-truncation quiet). */
+#define FMT(buf, ...)                                              \
+    do {                                                           \
+        int fmt_n_ = snprintf((buf), sizeof(buf), __VA_ARGS__);    \
+        assert(fmt_n_ >= 0 && (size_t)fmt_n_ < sizeof(buf));       \
+        (void)fmt_n_;                                              \
+    } while (0)
+
 static void test_sha256_nist_vectors(void) {
     char hex[SHA256_HEX_SIZE];
     sha256_bytes_hex((const uint8_t *)"abc", 3, hex);
@@ -66,14 +74,14 @@ static void test_cdc_shift_resistance_and_dedup(void) {
 
 static void test_backup_restore_and_verify_roundtrip(void) {
     char root[256];
-    snprintf(root, sizeof(root), "/tmp/cdc_snap_test_%ld", (long)getpid());
+    FMT(root, "/tmp/cdc_snap_test_%ld", (long)getpid());
     mkdir(root, 0755);
 
     char src[512], repo[512], restore1[512], restore2[512], fpath[512];
-    snprintf(src, sizeof(src), "%s/src", root);
-    snprintf(repo, sizeof(repo), "%s/repo", root);
-    snprintf(restore1, sizeof(restore1), "%s/restore_v1", root);
-    snprintf(restore2, sizeof(restore2), "%s/restore_v2", root);
+    FMT(src, "%s/src", root);
+    FMT(repo, "%s/repo", root);
+    FMT(restore1, "%s/restore_v1", root);
+    FMT(restore2, "%s/restore_v2", root);
     assert(mkdir(src, 0755) == 0);
 
     /* Write 80 KiB file for v1 */
@@ -86,7 +94,7 @@ static void test_backup_restore_and_verify_roundtrip(void) {
         data[i] = (uint8_t)(s >> 24);
     }
 
-    snprintf(fpath, sizeof(fpath), "%s/archive.bin", src);
+    FMT(fpath, "%s/archive.bin", src);
     FILE *fp = fopen(fpath, "wb");
     assert(fp != NULL);
     assert(fwrite(data, 1, len, fp) == len);
@@ -117,7 +125,7 @@ static void test_backup_restore_and_verify_roundtrip(void) {
     assert(restored == 1);
 
     char rest_file[512];
-    snprintf(rest_file, sizeof(rest_file), "%s/archive.bin", restore1);
+    FMT(rest_file, "%s/archive.bin", restore1);
     fp = fopen(rest_file, "rb");
     assert(fp != NULL);
     uint8_t *got = malloc(len);
@@ -135,10 +143,240 @@ static void test_backup_restore_and_verify_roundtrip(void) {
     free(data);
 }
 
+/* ------------------------------------------------------------ helpers */
+
+static void write_file(const char *path, const void *data, size_t len) {
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    if (len > 0) assert(fwrite(data, 1, len, fp) == len);
+    assert(fclose(fp) == 0);
+}
+
+static int file_exists(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+
+static void rm_rf(const char *path) {
+    char cmd[1200];
+    FMT(cmd, "rm -rf '%s'", path);
+    int rc = system(cmd);
+    assert(rc == 0);
+}
+
+/* Fresh scratch dir with src/ inside; returns root in out. */
+static void make_root(char *out, size_t cap, const char *tag) {
+    int n = snprintf(out, cap, "/tmp/cdc_snap_%s_%ld", tag, (long)getpid());
+    assert(n > 0 && (size_t)n < cap);
+    rm_rf(out);
+    assert(mkdir(out, 0755) == 0);
+    char src[512];
+    FMT(src, "%s/src", out);
+    assert(mkdir(src, 0755) == 0);
+}
+
+/* Regression: symlinks must not be followed (loops, files outside the source tree). */
+static void test_symlinks_are_skipped(void) {
+    char root[256], src[512], repo[512], outside[512], p[512];
+    make_root(root, sizeof(root), "symlink");
+    FMT(src, "%s/src", root);
+    FMT(repo, "%s/repo", root);
+    FMT(outside, "%s/outside_secret.txt", root);
+    write_file(outside, "secret", 6);
+    FMT(p, "%s/real.txt", src);
+    write_file(p, "hello", 5);
+    FMT(p, "%s/loop", src);
+    assert(symlink(src, p) == 0);          /* directory loop */
+    FMT(p, "%s/escape.txt", src);
+    assert(symlink(outside, p) == 0);      /* points outside src */
+
+    BackupStats st;
+    assert(repo_backup(repo, src, "s", &st) == 0);
+    assert(st.files_processed == 1);
+    rm_rf(root);
+}
+
+/* Regression: names containing ".." that are not a ".." component are legal. */
+static void test_dotdot_in_name_restores(void) {
+    char root[256], src[512], repo[512], dest[512], p[512];
+    make_root(root, sizeof(root), "dotdot");
+    FMT(src, "%s/src", root);
+    FMT(repo, "%s/repo", root);
+    FMT(dest, "%s/dest", root);
+    FMT(p, "%s/v1..2.txt", src);
+    write_file(p, "abc", 3);
+    FMT(p, "%s/empty", src);
+    write_file(p, "", 0);
+
+    BackupStats st;
+    assert(repo_backup(repo, src, "s", &st) == 0);
+    size_t restored = 0;
+    assert(repo_restore(repo, "s", dest, &restored) == 0);
+    assert(restored == 2);
+    FMT(p, "%s/v1..2.txt", dest);
+    assert(file_exists(p));
+    rm_rf(root);
+}
+
+/* Regression: a newline in a file name must not forge manifest records. */
+static void test_control_char_names_skipped(void) {
+    char root[256], src[512], repo[512], dest[512], p[512];
+    make_root(root, sizeof(root), "ctrl");
+    FMT(src, "%s/src", root);
+    FMT(repo, "%s/repo", root);
+    FMT(dest, "%s/dest", root);
+    FMT(p, "%s/ok.txt", src);
+    write_file(p, "fine", 4);
+    FMT(p, "%s/evil\nF\t0\tdeadbeef\t0\tpwned", src);
+    write_file(p, "x", 1);
+
+    BackupStats st;
+    assert(repo_backup(repo, src, "s", &st) == 0);
+    assert(st.files_processed == 1);
+    size_t restored = 0;
+    assert(repo_restore(repo, "s", dest, &restored) == 0);
+    assert(restored == 1);
+    RepoStats rs;
+    assert(repo_verify(repo, &rs) == 0);
+    rm_rf(root);
+}
+
+/* Regression: a truncated chunk left by a crash must be rewritten, not reused. */
+static void test_truncated_chunk_rewritten(void) {
+    char root[256], src[512], repo[512], p[512], chunks[512];
+    make_root(root, sizeof(root), "trunc");
+    FMT(src, "%s/src", root);
+    FMT(repo, "%s/repo", root);
+    FMT(p, "%s/a.txt", src);
+    write_file(p, "some chunk content", 18);
+
+    BackupStats st;
+    assert(repo_backup(repo, src, "s1", &st) == 0);
+    assert(st.new_chunks_written == 1);
+
+    /* Simulate the crash: truncate the chunk, and leave a stray temp file. */
+    char hex[SHA256_HEX_SIZE];
+    sha256_bytes_hex((const uint8_t *)"some chunk content", 18, hex);
+    FMT(chunks, "%s/chunks/%s", repo, hex);
+    assert(truncate(chunks, 4) == 0);
+    FMT(p, "%s/chunks/%s.tmp.999", repo, hex);
+    write_file(p, "junk", 4);
+
+    RepoStats rs;
+    assert(repo_verify(repo, &rs) != 0);
+    assert(rs.corrupted_chunks == 1);
+
+    assert(repo_backup(repo, src, "s2", &st) == 0);
+    assert(st.new_chunks_written == 1 && st.reused_chunks == 0);
+    assert(repo_verify(repo, &rs) == 0);
+    assert(rs.snapshot_count == 2 && rs.verified_chunks == 1);
+    rm_rf(root);
+}
+
+/* Regression: failed backups leave no snapshot; restore rejects incomplete snapshots. */
+static void test_incomplete_snapshot_rejected(void) {
+    char root[256], src[512], repo[512], dest[512], p[512], snap[512];
+    make_root(root, sizeof(root), "incomplete");
+    FMT(src, "%s/src", root);
+    FMT(repo, "%s/repo", root);
+    FMT(dest, "%s/dest", root);
+
+    BackupStats st;
+    char missing[512];
+    FMT(missing, "%s/does_not_exist", root);
+    assert(repo_backup(repo, missing, "bad", &st) != 0);
+    FMT(snap, "%s/snapshots/bad.snap", repo);
+    assert(!file_exists(snap));
+
+    /* Snapshot names may not escape the snapshots dir; overlong names fail cleanly. */
+    assert(repo_backup(repo, src, "../x", &st) != 0);
+    char longname[1100];
+    memset(longname, 'n', sizeof(longname) - 1);
+    longname[sizeof(longname) - 1] = '\0';
+    assert(repo_backup(repo, src, longname, &st) != 0);
+
+    FMT(p, "%s/a.txt", src);
+    write_file(p, "hello world", 11);
+    assert(repo_backup(repo, src, "good", &st) == 0);
+
+    /* Drop the end marker -> restore and verify must fail. */
+    FMT(snap, "%s/snapshots/good.snap", repo);
+    char buf[4096];
+    FILE *fp = fopen(snap, "rb");
+    assert(fp != NULL);
+    size_t n = fread(buf, 1, sizeof(buf), fp);
+    fclose(fp);
+    assert(n > 0 && n < sizeof(buf));
+    buf[n] = '\0';
+    char *e = strstr(buf, "E\t");
+    assert(e != NULL);
+    FMT(p, "%s/snapshots/cut.snap", repo);
+    write_file(p, buf, (size_t)(e - buf));
+
+    /* A manifest with a ".." path component must be rejected. */
+    char evil[4096];
+    char *f_end = strchr(buf, '\n');
+    assert(f_end != NULL);
+    const char *rest = f_end + 1;
+    char fline[512];
+    memcpy(fline, buf, (size_t)(f_end - buf));
+    fline[f_end - buf] = '\0';
+    char *last_tab = strrchr(fline, '\t');
+    assert(last_tab != NULL);
+    *last_tab = '\0';
+    FMT(evil, "%s\t../escape.txt\n%s", fline, rest);
+    FMT(p, "%s/snapshots/evil.snap", repo);
+    write_file(p, evil, strlen(evil));
+
+    size_t restored = 0;
+    assert(repo_restore(repo, "cut", dest, &restored) != 0);
+    assert(restored == 0);
+    assert(repo_restore(repo, "evil", dest, &restored) != 0);
+    char esc[512];
+    FMT(esc, "%s/escape.txt", root);
+    assert(!file_exists(esc));
+    assert(repo_restore(repo, "good", dest, &restored) == 0 && restored == 1);
+
+    RepoStats rs;
+    assert(repo_verify(repo, &rs) != 0);
+    assert(rs.snapshot_count == 3 && rs.invalid_snapshots == 2);
+    rm_rf(root);
+}
+
+/* Regression: verify must notice snapshots referencing missing chunks. */
+static void test_verify_detects_missing_chunk(void) {
+    char root[256], src[512], repo[512], p[512];
+    make_root(root, sizeof(root), "missing");
+    FMT(src, "%s/src", root);
+    FMT(repo, "%s/repo", root);
+    FMT(p, "%s/a.txt", src);
+    write_file(p, "payload", 7);
+
+    BackupStats st;
+    assert(repo_backup(repo, src, "s", &st) == 0);
+    RepoStats rs;
+    assert(repo_verify(repo, &rs) == 0);
+    assert(rs.referenced_chunks == 1 && rs.missing_chunks == 0);
+
+    char hex[SHA256_HEX_SIZE];
+    sha256_bytes_hex((const uint8_t *)"payload", 7, hex);
+    FMT(p, "%s/chunks/%s", repo, hex);
+    assert(unlink(p) == 0);
+    assert(repo_verify(repo, &rs) != 0);
+    assert(rs.missing_chunks == 1 && rs.corrupted_chunks == 0);
+    rm_rf(root);
+}
+
 int main(void) {
     test_sha256_nist_vectors();
     test_cdc_shift_resistance_and_dedup();
     test_backup_restore_and_verify_roundtrip();
+    test_symlinks_are_skipped();
+    test_dotdot_in_name_restores();
+    test_control_char_names_skipped();
+    test_truncated_chunk_rewritten();
+    test_incomplete_snapshot_rejected();
+    test_verify_detects_missing_chunk();
     printf("All cdc-snapshot-c tests passed!\n");
     return 0;
 }
